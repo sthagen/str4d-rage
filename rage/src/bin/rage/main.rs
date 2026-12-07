@@ -23,6 +23,8 @@ mod error;
 
 mod i18n;
 
+mod pqc;
+
 #[macro_export]
 macro_rules! fl {
     ($message_id:literal) => {{
@@ -44,12 +46,18 @@ fn set_up_io(
     input: Option<String>,
     output: Option<String>,
     output_format: file_io::OutputFormat,
+    output_mode: u32,
 ) -> io::Result<(file_io::InputReader, file_io::OutputWriter)> {
     let input = file_io::InputReader::new(input)?;
 
     // Create an output to the user-requested location.
-    let output =
-        file_io::OutputWriter::new(output, true, output_format, 0o666, input.is_terminal())?;
+    let output = file_io::OutputWriter::new(
+        output,
+        true,
+        output_format,
+        output_mode,
+        input.is_terminal(),
+    )?;
 
     Ok((input, output))
 }
@@ -97,7 +105,7 @@ impl<R: io::Read, const N: usize> io::Read for ReadChecker<R, N> {
     }
 }
 
-fn encrypt(opts: AgeOptions) -> Result<(), error::EncryptError> {
+fn encrypt(opts: AgeOptions, policy: &pqc::PqcPolicy) -> Result<(), error::EncryptError> {
     if opts.plugin_name.is_some() {
         return Err(error::EncryptError::PluginNameFlag);
     }
@@ -111,7 +119,7 @@ fn encrypt(opts: AgeOptions) -> Result<(), error::EncryptError> {
     #[cfg(not(unix))]
     let has_file_argument = opts.input.is_some();
 
-    let (input, output) = set_up_io(opts.input, opts.output, output_format)?;
+    let (input, output) = set_up_io(opts.input, opts.output, output_format, 0o666)?;
 
     let is_stdin = match input {
         file_io::InputReader::File(_) => false,
@@ -182,10 +190,15 @@ fn encrypt(opts: AgeOptions) -> Result<(), error::EncryptError> {
             &mut stdin_guard,
         )?;
 
-        age::Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref() as _))?
+        let checked: Vec<_> = recipients
+            .iter()
+            .map(|r| pqc::EncryptPolicy::new(policy, r.as_ref()))
+            .collect();
+        age::Encryptor::with_recipients(checked.iter().map(|r| r as &dyn age::Recipient))?
     };
 
     let mut output = encryptor.wrap_output(ArmoredWriter::wrap_output(output, format)?)?;
+    policy.header_encrypted();
 
     // Give more useful errors specifically when writing to the output.
     let map_io_errors = |e: io::Error| match e.kind() {
@@ -231,7 +244,7 @@ fn write_output<R: io::Read, W: io::Write>(
     Ok(())
 }
 
-fn decrypt(opts: AgeOptions) -> Result<(), error::DecryptError> {
+fn decrypt(opts: AgeOptions, policy: &pqc::PqcPolicy) -> Result<(), error::DecryptError> {
     if opts.armor {
         return Err(error::DecryptError::ArmorFlag);
     }
@@ -253,7 +266,12 @@ fn decrypt(opts: AgeOptions) -> Result<(), error::DecryptError> {
     #[cfg(not(unix))]
     let has_file_argument = opts.input.is_some();
 
-    let (input, output) = set_up_io(opts.input, opts.output, file_io::OutputFormat::Unknown)?;
+    let (input, output) = set_up_io(
+        opts.input,
+        opts.output,
+        file_io::OutputFormat::Unknown,
+        0o600,
+    )?;
 
     let is_stdin = match input {
         file_io::InputReader::File(_) => false,
@@ -297,6 +315,9 @@ fn decrypt(opts: AgeOptions) -> Result<(), error::DecryptError> {
     );
 
     let decryptor = age::Decryptor::new_buffered(ArmoredReader::new(input))?;
+    policy
+        .check_decrypt(&decryptor)
+        .map_err(error::DecryptError::PostquantumRequired)?;
 
     if decryptor.is_scrypt() {
         if identities_were_provided {
@@ -322,6 +343,7 @@ fn decrypt(opts: AgeOptions) -> Result<(), error::DecryptError> {
                 decryptor
                     .decrypt(Some(&identity as _).into_iter())
                     .map_err(|e| e.into())
+                    .inspect(|_| policy.header_decrypted())
                     .and_then(|input| write_output(input, output))
             }
             Err(pinentry::Error::Cancelled) => Ok(()),
@@ -347,6 +369,7 @@ fn decrypt(opts: AgeOptions) -> Result<(), error::DecryptError> {
         decryptor
             .decrypt(identities.iter().map(|i| i.as_ref() as &dyn Identity))
             .map_err(|e| e.into())
+            .inspect(|_| policy.header_decrypted())
             .and_then(|input| write_output(input, output))
     }
 }
@@ -374,6 +397,10 @@ fn main() -> Result<(), error::Error> {
     }
 
     let opts = AgeOptions::parse();
+    let policy = pqc::PqcPolicy::from_env().map_err(|setting| match setting {
+        pqc::InvalidSetting::Required => error::Error::InvalidPqcRequired,
+        pqc::InvalidSetting::Warnings => error::Error::InvalidPqcWarnings,
+    })?;
 
     if opts.encrypt && opts.decrypt {
         return Err(error::Error::MixedEncryptAndDecrypt);
@@ -395,8 +422,8 @@ fn main() -> Result<(), error::Error> {
     }
 
     if opts.decrypt {
-        decrypt(opts).map_err(error::Error::from)
+        decrypt(opts, &policy).map_err(error::Error::from)
     } else {
-        encrypt(opts).map_err(error::Error::from)
+        encrypt(opts, &policy).map_err(error::Error::from)
     }
 }

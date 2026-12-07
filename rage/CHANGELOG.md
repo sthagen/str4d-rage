@@ -12,9 +12,44 @@ to 1.0.0 are beta releases.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-01
+### Added
+- Support for new native age recipient types:
+  - `age1pq1..`
+- `--pq` option to `rage-keygen`.
+- `AGE_PQC_REQUIRED` environment variable for `rage` and `rage-mount`, with the
+  following allowed values:
+  - `YES` requires post-quantum recipients for encryption (fail-closed), and
+    rejects files with recognized classic recipient stanzas on decryption
+    (fail-open on unknown stanza kinds).
+  - `ALLOW_ONLY_DECRYPT` applies only the encryption requirement.
+  - `ALLOW_INSECURE` (the default when unset or empty) does not apply any
+    requirements (the previous behaviour).
+
 ### Changed
-- MSRV is now 1.85.0.
+- MSRV is now 1.87.0.
 - MSRV for `rage-mount` (behind the `mount` feature flag) is now 1.88.0.
+- `age1tag1..` and `age1tagpq1..` recipients now produce version 2 tagged
+  stanzas (`p256tagv2` and `mlkem768p256tagv2`). Files encrypted to these
+  recipients can only be decrypted by identities that support the new stanzas;
+  plugins that only recognise the previous `p256tag` and `mlkem768p256tag`
+  stanzas need to be updated.
+- Invalid native `pq`, `tag`, and `tagpq` recipients are now reported as errors
+  instead of being passed to an external plugin with the same name.
+- `rage-keygen` now generates hybrid post-quantum keys by default. The prior
+  classic identities can be generated with `rage-keygen --pq=false`.
+- `rage` and `rage-mount` now warn on standard error when an operation is
+  allowed but would have been rejected by `AGE_PQC_REQUIRED=YES`. Set
+  `AGE_PQC_WARNINGS=VERBOSE` for more detail, or
+  `AGE_PQC_WARNINGS=SILENCE_I_KNOW_ITS_NOT_SAFE` to suppress warnings.
+- On Unix, `rage -d -o FILE` now creates new plaintext files with mode `0o600`
+  before applying the umask. Existing files retain their permissions.
+- Unused implicit Cargo dependency features have been removed.
+
+### Fixed
+- Debian release builds no longer depend on Cargo's internal directory layout to
+  locate generated shell completions and manpages. Packagers can set
+  `RAGE_ASSETS_DIR` to choose where the build script writes these files.
 
 ## [0.11.4, 0.12.1] - 2026-07-14
 ### Fixed

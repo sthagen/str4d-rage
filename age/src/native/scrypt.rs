@@ -1,7 +1,6 @@
 //! The "scrypt" passphrase-based recipient type, native to age.
 
 use std::collections::HashSet;
-use std::iter;
 use std::time::Duration;
 
 use age_core::{
@@ -16,7 +15,6 @@ use rand::{
     rand_core::UnwrapErr,
     rngs::SysRng,
 };
-use zeroize::Zeroize;
 
 use crate::{
     error::{DecryptError, EncryptError},
@@ -100,9 +98,9 @@ fn target_scrypt_work_factor() -> u8 {
 /// same file.
 ///
 /// This API should only be used with a passphrase that was provided by (or generated
-/// for) a human. For programmatic use cases, instead generate an [`x25519::Identity`].
+/// for) a human. For programmatic use cases, instead generate a [`pq::Identity`].
 ///
-/// [`x25519::Identity`]: crate::x25519::Identity
+/// [`pq::Identity`]: crate::pq::Identity
 pub struct Recipient {
     passphrase: SecretString,
     log_n: u8,
@@ -151,11 +149,12 @@ impl crate::Recipient for Recipient {
 
         let enc_key =
             scrypt(&inner_salt, self.log_n, self.passphrase.expose_secret()).expect("log_n < 64");
-        let encrypted_file_key = aead_encrypt(&enc_key, file_key.expose_secret());
+        let encrypted_file_key = aead_encrypt(enc_key.expose_secret(), file_key.expose_secret());
 
         let encoded_salt = BASE64_STANDARD_NO_PAD.encode(salt);
 
-        let label = Alphanumeric.sample_string(&mut rng, 32);
+        let mut labels = super::label_pq_only();
+        labels.insert(Alphanumeric.sample_string(&mut rng, 32));
 
         Ok((
             vec![Stanza {
@@ -163,7 +162,7 @@ impl crate::Recipient for Recipient {
                 args: vec![encoded_salt, format!("{}", self.log_n)],
                 body: encrypted_file_key,
             }],
-            iter::once(label).collect(),
+            labels,
         ))
     }
 }
@@ -265,13 +264,9 @@ impl crate::Identity for Identity {
         // does not bypass any scrypt work, but that work can be precomputed in an online
         // oracle scenario.
         Some(
-            aead_decrypt(&enc_key, FILE_KEY_BYTES, &stanza.body)
-                .map(|mut pt| {
-                    // It's ours!
-                    FileKey::init_with_mut(|file_key| {
-                        file_key.copy_from_slice(&pt);
-                        pt.zeroize();
-                    })
+            aead_decrypt(enc_key.expose_secret(), FILE_KEY_BYTES, &stanza.body)
+                .map(|pt| {
+                    FileKey::init_with_mut(|file_key| file_key.copy_from_slice(pt.expose_secret()))
                 })
                 .map_err(DecryptError::from),
         )

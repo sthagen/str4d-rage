@@ -10,10 +10,68 @@ to 1.0.0 are beta releases.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-01
+### Added
+- Support for new native age recipient types:
+  - `age::pq::{Identity, Recipient}`
+- `age::Decryptor::has_recipient_stanza_tag`
+- `legacy-decrypt` and `legacy` feature flags. These gate the non-post-quantum
+  APIs: `legacy-decrypt` exposes just decryption, while `legacy` also enables
+  encryption. Default-enabled in this release, but expect these to be disabled
+  by default in a future release.
+- `age::EncryptError::LegacyEncryptionDisabled`
+- `age::cli_common::ReadError::{InvalidRecipientEncoding, LegacyEncryptionDisabled}`
+
 ### Changed
-- MSRV is now 1.85.0.
-- Migrated to `chacha20poly1305 0.11`, `curve25519-dalek 5`, `hmac 0.13`,
-  `rand 0.10`, `rsa =0.10.0-rc.18`.
+- MSRV is now 1.87.0.
+- Migrated to `base64 0.23`, `chacha20poly1305 0.11`, `curve25519-dalek 5`,
+  `hmac 0.13`, `rand 0.10`, `rsa 0.10`.
+- `age::tag::Recipient` now produces `p256tagv2` stanzas instead of `p256tag`.
+- `age::tagpq::Recipient` now produces `mlkem768p256tagv2` stanzas instead of
+  `mlkem768p256tag`.
+- Identity implementations that only recognise the previous `p256tag` and
+  `mlkem768p256tag` stanzas ignore the new ones, and need to be updated to
+  decrypt files produced after this change.
+- The following APIs are now gated behind the new feature flags. Crate users
+  that set `default-features = false` need to enable the corresponding flag to
+  keep using them:
+  - `legacy-decrypt`: `age::x25519`, and `age::ssh` (which also still requires
+    the `ssh` feature flag).
+  - `legacy`: `age::tag`, `age::x25519::Identity::generate`, and the
+    `std::str::FromStr` and `age::Recipient` impls for `age::x25519::Recipient`
+    and `age::ssh::Recipient`.
+- `age::cli_common`:
+  - `file_io::{StdoutWriter, OutputWriter}` no longer expose buffered stdout
+    contents in their `Debug` formatting.
+  - `read_recipients` no longer tries an external plugin when a native recipient
+    encoding is invalid or its encryption support is disabled. It instead
+    returns `ReadError::InvalidRecipientEncoding` (which carries both the
+    recipient and the reason it is invalid, and is now also returned in place of
+    `ReadError::InvalidRecipient` when no plugin can parse the recipient), or
+    `ReadError::LegacyEncryptionDisabled`.
+  - `ReadError` now abbreviates long recipients when displayed.
+- `age::scrypt::Recipient` now returns the `postquantum` label in its label set.
+  It still cannot be combined with other recipients.
+- Unused implicit Cargo dependency features have been removed.
+- Best-effort zeroization now covers more of the crate's buffers containing key
+  material or plaintext.
+
+### Fixed
+- Bech32 key parsing again rejects nonzero or excessive trailing padding bits.
+  This fixes a regression introduced in 0.12.0: `age` 0.11.x rejected these keys.
+- Native recipient and identity parsers require the expected Bech32 prefix case:
+  lowercase for recipients and uppercase for identities.
+- `age::armor::ArmoredWriter` no longer breaks line wrapping when flushed
+  partway through a file.
+
+### Deprecated
+- `age::x25519` encryption:
+  - `x25519::Identity::generate` (use `age::pq::Identity::generate` instead).
+  - `x25519::Recipient`
+- `age::tag` encryption:
+  - `tag::Recipient` (use `age::tagpq::Recipient` instead).
+- `age::ssh` encryption:
+  - `ssh::Recipient` (use `age::pq` instead).
 
 ## [0.11.5, 0.12.1] - 2026-07-14
 ### Fixed

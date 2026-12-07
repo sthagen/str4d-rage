@@ -1,11 +1,15 @@
 //! The "ssh-rsa" and "ssh-ed25519" recipient types, which allow reusing existing SSH keys
 //! for encryption with age-encryption.org/v1.
 //!
-//! These recipient types should only be used for compatibility with existing keys, and
-//! native X25519 keys should be preferred otherwise.
+//! These recipient types are deprecated for encryption and should only be used for
+//! compatibility with existing keys. For new encryption, generate [`crate::pq::Identity`]
+//! keys and use the corresponding [`crate::pq::Recipient`] instead.
 //!
 //! Note that these recipient types are not anonymous: the encrypted message will include
 //! a short 32-bit ID of the public key.
+
+// The SSH implementation and its tests remain available for existing keys.
+#![allow(deprecated)]
 
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{AeadCore, Aes256Gcm};
@@ -14,6 +18,7 @@ use bcrypt_pbkdf::bcrypt_pbkdf;
 use cipher::typenum::Unsigned;
 use nom::Parser;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::DecryptError;
 
@@ -74,7 +79,7 @@ impl OpenSshCipher {
         kdf: &OpenSshKdf,
         p: SecretString,
         ct: &[u8],
-    ) -> Result<Vec<u8>, DecryptError> {
+    ) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
         match self {
             OpenSshCipher::Aes256Cbc => decrypt::aes_cbc::<Aes256CbcDec>(kdf, p, ct),
             OpenSshCipher::Aes128Ctr => decrypt::aes_ctr::<Aes128Ctr>(kdf, p, ct),
@@ -92,10 +97,10 @@ enum OpenSshKdf {
 }
 
 impl OpenSshKdf {
-    fn derive(&self, passphrase: SecretString, out_len: usize) -> Option<Vec<u8>> {
+    fn derive(&self, passphrase: SecretString, out_len: usize) -> Option<Zeroizing<Vec<u8>>> {
         match self {
             OpenSshKdf::Bcrypt { salt, rounds } => {
-                let mut output = vec![0; out_len];
+                let mut output = Zeroizing::new(vec![0; out_len]);
                 bcrypt_pbkdf(passphrase.expose_secret(), salt, *rounds, &mut output)
                     // The only error that can occur is if `passphrase` is empty. All
                     // other errors are prevented by construction.
@@ -141,23 +146,30 @@ impl EncryptedKey {
 
 mod decrypt {
     use aes::cipher::{BlockModeDecrypt, KeyIvInit, StreamCipher, block_padding::NoPadding};
-    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::aead::{AeadInOut, KeyInit};
     use age_core::secrecy::SecretString;
-    use cipher::array::{Array, ArraySize};
+    use cipher::{
+        array::{Array, ArraySize},
+        typenum::Unsigned,
+    };
+    use zeroize::Zeroizing;
 
     use super::OpenSshKdf;
     use crate::error::DecryptError;
 
+    type DerivedKeyMaterial<KeySize, IvSize> =
+        (Zeroizing<Array<u8, KeySize>>, Zeroizing<Array<u8, IvSize>>);
+
     fn derive_key_material<KeySize: ArraySize, IvSize: ArraySize>(
         kdf: &OpenSshKdf,
         passphrase: SecretString,
-    ) -> Option<(Array<u8, KeySize>, Array<u8, IvSize>)> {
+    ) -> Option<DerivedKeyMaterial<KeySize, IvSize>> {
         kdf.derive(passphrase, KeySize::USIZE + IvSize::USIZE)
             .map(|kdf_output| {
                 let (key, iv) = kdf_output.split_at(KeySize::USIZE);
                 (
-                    Array::try_from(key).expect("key is correct length"),
-                    Array::try_from(iv).expect("iv is correct length"),
+                    Zeroizing::new(Array::try_from(key).expect("key is correct length")),
+                    Zeroizing::new(Array::try_from(iv).expect("iv is correct length")),
                 )
             })
     }
@@ -166,39 +178,49 @@ mod decrypt {
         kdf: &OpenSshKdf,
         passphrase: SecretString,
         ciphertext: &[u8],
-    ) -> Result<Vec<u8>, DecryptError> {
+    ) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
         let (key, iv) = derive_key_material::<C::KeySize, C::IvSize>(kdf, passphrase)
             .ok_or(DecryptError::KeyDecryptionFailed)?;
         let cipher = C::new(&key, &iv);
+        let mut plaintext = Zeroizing::new(ciphertext.to_vec());
         cipher
-            .decrypt_padded_vec::<NoPadding>(ciphertext)
-            .map_err(|_| DecryptError::KeyDecryptionFailed)
+            .decrypt_padded::<NoPadding>(&mut plaintext)
+            .map_err(|_| DecryptError::KeyDecryptionFailed)?;
+        Ok(plaintext)
     }
 
     pub(super) fn aes_ctr<C: StreamCipher + KeyIvInit>(
         kdf: &OpenSshKdf,
         passphrase: SecretString,
         ciphertext: &[u8],
-    ) -> Result<Vec<u8>, DecryptError> {
+    ) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
         let (key, iv) = derive_key_material::<C::KeySize, C::IvSize>(kdf, passphrase)
             .ok_or(DecryptError::KeyDecryptionFailed)?;
         let mut cipher = C::new(&key, &iv);
-        let mut plaintext = ciphertext.to_vec();
+        let mut plaintext = Zeroizing::new(ciphertext.to_vec());
         cipher.apply_keystream(&mut plaintext);
         Ok(plaintext)
     }
 
-    pub(super) fn aes_gcm<C: Aead + KeyInit>(
+    pub(super) fn aes_gcm<C: AeadInOut + KeyInit>(
         kdf: &OpenSshKdf,
         passphrase: SecretString,
         ciphertext: &[u8],
-    ) -> Result<Vec<u8>, DecryptError> {
+    ) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
         let (key, nonce) = derive_key_material::<C::KeySize, C::NonceSize>(kdf, passphrase)
             .ok_or(DecryptError::KeyDecryptionFailed)?;
         let cipher = C::new(&key);
+        let tag_len = C::TagSize::USIZE;
+        let (encrypted, tag) = ciphertext
+            .split_at_checked(ciphertext.len().saturating_sub(tag_len))
+            .filter(|(_, tag)| tag.len() == tag_len)
+            .ok_or(DecryptError::KeyDecryptionFailed)?;
+        let mut plaintext = Zeroizing::new(encrypted.to_vec());
+        let tag = Array::try_from(tag).map_err(|_| DecryptError::KeyDecryptionFailed)?;
         cipher
-            .decrypt(&nonce, ciphertext)
-            .map_err(|_| DecryptError::KeyDecryptionFailed)
+            .decrypt_inout_detached(&nonce, &[], plaintext.as_mut_slice().into(), &tag)
+            .map_err(|_| DecryptError::KeyDecryptionFailed)?;
+        Ok(plaintext)
     }
 }
 
@@ -217,8 +239,8 @@ mod read_ssh {
     use rsa::BoxedUint;
 
     use super::{
-        EncryptedKey, Identity, OpenSshCipher, OpenSshKdf, SSH_ED25519_KEY_PREFIX,
-        SSH_RSA_KEY_PREFIX,
+        EncryptedKey, Identity, OpenSshCipher, OpenSshKdf, ParseRecipientKeyError,
+        SSH_ED25519_KEY_PREFIX, SSH_RSA_KEY_PREFIX,
         identity::{UnencryptedKey, UnsupportedKey},
     };
 
@@ -343,12 +365,12 @@ mod read_ssh {
     /// Internal OpenSSH encoding of an RSA private key.
     ///
     /// - [OpenSSH serialization code](https://github.com/openssh/openssh-portable/blob/4103a3ec7c68493dbc4f0994a229507e943a86d3/sshkey.c#L3187-L3198)
-    fn openssh_rsa_privkey(input: &[u8]) -> IResult<&[u8], rsa::RsaPrivateKey> {
+    fn openssh_rsa_privkey(input: &[u8]) -> IResult<&[u8], rsa::PrivateKey> {
         delimited(
             string_tag(SSH_RSA_KEY_PREFIX),
             map_res(
                 (mpint, mpint, mpint, mpint, mpint, mpint),
-                |(n, e, d, _iqmp, p, q)| rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q]),
+                |(n, e, d, _iqmp, p, q)| rsa::PrivateKey::from_components(n, e, d, vec![p, q]),
             ),
             comment_and_padding,
         )
@@ -500,22 +522,31 @@ mod read_ssh {
     /// mpint     n
     /// ```
     ///
-    /// Returns `None` if the modulus is larger than `max_size`.
+    /// Reports out-of-range moduli separately from SSH parsing errors.
     pub(super) fn rsa_pubkey(
-        max_size: usize,
-    ) -> impl Fn(&[u8]) -> IResult<&[u8], Option<rsa::RsaPublicKey>> {
-        move |input| {
-            preceded(
-                string_tag(SSH_RSA_KEY_PREFIX),
-                map_res((mpint, mpint), |(exponent, modulus)| {
-                    match rsa::RsaPublicKey::new_with_max_size(modulus, exponent, max_size) {
-                        Err(rsa::Error::ModulusTooLarge) => Ok(None),
-                        res => res.map(Some),
+        input: &[u8],
+    ) -> IResult<&[u8], Result<rsa::PublicKey, ParseRecipientKeyError>> {
+        preceded(
+            string_tag(SSH_RSA_KEY_PREFIX),
+            map_res(
+                (mpint, mpint),
+                |(exponent, modulus)| match rsa::PublicKey::new_with_size_limits(
+                    modulus,
+                    exponent,
+                    2048..=rsa::PublicKey::MAX_SIZE,
+                ) {
+                    Ok(key) => Ok(Ok(key)),
+                    Err(rsa::Error::ModulusTooSmall) => {
+                        Ok(Err(ParseRecipientKeyError::RsaModulusTooSmall))
                     }
-                }),
-            )
-            .parse_complete(input)
-        }
+                    Err(rsa::Error::ModulusTooLarge) => {
+                        Ok(Err(ParseRecipientKeyError::RsaModulusTooLarge))
+                    }
+                    Err(e) => Err(e),
+                },
+            ),
+        )
+        .parse_complete(input)
     }
 
     /// An SSH-encoded Ed25519 public key.
@@ -577,7 +608,7 @@ mod write_ssh {
     /// mpint     e
     /// mpint     n
     /// ```
-    pub(super) fn rsa_pubkey<W: Write>(pubkey: &rsa::RsaPublicKey) -> impl SerializeFn<W> + use<W> {
+    pub(super) fn rsa_pubkey<W: Write>(pubkey: &rsa::PublicKey) -> impl SerializeFn<W> + use<W> {
         tuple((
             string(SSH_RSA_KEY_PREFIX),
             mpint(pubkey.e()),

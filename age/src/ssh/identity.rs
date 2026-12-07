@@ -1,9 +1,8 @@
 use age_core::{
     format::{FILE_KEY_BYTES, FileKey, Stanza},
-    primitives::{aead_decrypt, hkdf},
+    primitives::{aead_decrypt, hkdf_into},
     secrecy::{ExposeSecret, SecretBox},
 };
-use base64::prelude::BASE64_STANDARD;
 use nom::{
     IResult, Parser,
     branch::alt,
@@ -18,7 +17,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::fmt;
 use std::io;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     EncryptedKey, SSH_ED25519_RECIPIENT_KEY_LABEL, SSH_ED25519_RECIPIENT_TAG, SSH_RSA_OAEP_LABEL,
@@ -28,14 +27,14 @@ use crate::{
     Callbacks,
     error::DecryptError,
     fl,
-    util::read::{base64_arg, wrapped_str_while_encoded},
+    util::read::{base64_arg, wrapped_base64},
     wfl, wlnfl,
 };
 
 /// An SSH private key for decrypting an age file.
 pub enum UnencryptedKey {
     /// An ssh-rsa private key.
-    SshRsa(Vec<u8>, Box<rsa::RsaPrivateKey>),
+    SshRsa(Vec<u8>, Box<rsa::PrivateKey>),
     /// An ssh-ed25519 key pair.
     SshEd25519(Vec<u8>, SecretBox<[u8; 64]>),
 }
@@ -109,15 +108,21 @@ impl UnencryptedKey {
                         .into();
 
                 let sk: StaticSecret = {
-                    let mut sk = [0; 32];
+                    let mut sk = Zeroizing::new([0; 32]);
                     // privkey format is seed || pubkey
                     sk.copy_from_slice(&Sha512::digest(&privkey.expose_secret()[0..32])[0..32]);
-                    sk.into()
+                    StaticSecret::from(*sk)
                 };
                 let pk = X25519PublicKey::from(&sk);
 
-                let tweak: StaticSecret =
-                    hkdf(ssh_key, SSH_ED25519_RECIPIENT_KEY_LABEL, &[]).into();
+                let mut tweak_bytes = Zeroizing::new([0; 32]);
+                hkdf_into(
+                    ssh_key,
+                    SSH_ED25519_RECIPIENT_KEY_LABEL,
+                    &[],
+                    &mut tweak_bytes,
+                );
+                let tweak = StaticSecret::from(*tweak_bytes);
                 let shared_secret = tweak
                     .diffie_hellman(&X25519PublicKey::from(*sk.diffie_hellman(&epk).as_bytes()));
 
@@ -125,10 +130,12 @@ impl UnencryptedKey {
                 salt[..32].copy_from_slice(epk.as_bytes());
                 salt[32..].copy_from_slice(pk.as_bytes());
 
-                let enc_key = hkdf(
+                let mut enc_key = Zeroizing::new([0; 32]);
+                hkdf_into(
                     &salt,
                     SSH_ED25519_RECIPIENT_KEY_LABEL,
                     shared_secret.as_bytes(),
+                    &mut enc_key,
                 );
 
                 // A failure to decrypt is fatal, because we assume that we won't
@@ -136,11 +143,9 @@ impl UnencryptedKey {
                 Some(
                     aead_decrypt(&enc_key, FILE_KEY_BYTES, &stanza.body)
                         .map_err(DecryptError::from)
-                        .map(|mut pt| {
-                            // It's ours!
+                        .map(|pt| {
                             FileKey::init_with_mut(|file_key| {
-                                file_key.copy_from_slice(&pt);
-                                pt.zeroize();
+                                file_key.copy_from_slice(pt.expose_secret())
                             })
                         }),
                 )
@@ -247,7 +252,7 @@ impl Identity {
     ///
     /// `filename` is the path to the file that the input is reading from, if any.
     pub fn from_buffer<R: io::BufRead>(mut data: R, filename: Option<String>) -> io::Result<Self> {
-        let mut buf = String::new();
+        let mut buf = Zeroizing::new(String::new());
         loop {
             match ssh_identity(&buf) {
                 Ok((_, mut identity)) => {
@@ -335,13 +340,13 @@ fn rsa_privkey(input: &str) -> IResult<&str, Identity> {
             map_opt(
                 pair(
                     opt(terminated(rsa_pem_encryption_header, line_ending)),
-                    wrapped_str_while_encoded(BASE64_STANDARD),
+                    wrapped_base64,
                 ),
                 |(enc_header, privkey)| {
                     if enc_header.is_some() {
                         Some(UnsupportedKey::EncryptedPem.into())
                     } else {
-                        rsa::RsaPrivateKey::from_pkcs1_der(&privkey)
+                        rsa::PrivateKey::from_pkcs1_der(&privkey)
                             .ok()
                             .map(|privkey| {
                                 let mut ssh_key = vec![];
@@ -365,7 +370,7 @@ fn openssh_privkey(input: &str) -> IResult<&str, Identity> {
     preceded(
         pair(tag("-----BEGIN OPENSSH PRIVATE KEY-----"), line_ending),
         terminated(
-            map_opt(wrapped_str_while_encoded(BASE64_STANDARD), |privkey| {
+            map_opt(wrapped_base64, |privkey| {
                 read_ssh::openssh_privkey(&privkey).ok().map(|(_, key)| key)
             }),
             pair(line_ending, tag("-----END OPENSSH PRIVATE KEY-----")),
@@ -378,7 +383,7 @@ pub(crate) fn ssh_identity(input: &str) -> IResult<&str, Identity> {
     alt((rsa_privkey, openssh_privkey)).parse(input)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy"))]
 pub(crate) mod tests {
     use age_core::{
         format::FileKey,

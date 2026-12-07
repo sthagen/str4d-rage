@@ -5,9 +5,10 @@ use core::fmt;
 use bech32::primitives::decode::CheckedHrpstring;
 use chacha20poly1305::{
     ChaCha20Poly1305,
-    aead::{self, Aead, AeadCore, KeyInit, common::typenum::Unsigned},
+    aead::{self, Aead, AeadCore, AeadInOut, KeyInit, common::typenum::Unsigned},
 };
 use hkdf::Hkdf;
+use secrecy::{ExposeSecretMut, SecretSlice};
 use sha2::Sha256;
 
 /// `encrypt[key](plaintext)` - encrypts a message with a one-time key.
@@ -34,26 +35,43 @@ pub fn aead_decrypt(
     key: &[u8; 32],
     size: usize,
     ciphertext: &[u8],
-) -> Result<Vec<u8>, aead::Error> {
-    if ciphertext.len() != size + <ChaCha20Poly1305 as AeadCore>::TagSize::to_usize() {
+) -> Result<SecretSlice<u8>, aead::Error> {
+    const TAG_LEN: usize = <ChaCha20Poly1305 as AeadCore>::TagSize::USIZE;
+    let (encrypted, tag) = ciphertext
+        .split_last_chunk::<TAG_LEN>()
+        .ok_or(aead::Error)?;
+    if encrypted.len() != size {
         return Err(aead::Error);
     }
 
+    let mut plaintext = SecretSlice::from(encrypted.to_vec());
     let c = ChaCha20Poly1305::new(key.into());
-    c.decrypt(&[0; 12].into(), ciphertext)
+    c.decrypt_inout_detached(
+        &[0; 12].into(),
+        &[],
+        plaintext.expose_secret_mut().into(),
+        tag.into(),
+    )?;
+    Ok(plaintext)
 }
 
 /// `HKDF[salt, label](key, 32)`
 ///
-/// HKDF from [RFC 5869] with SHA-256.
+/// HKDF from [RFC 5869] with SHA-256. Use [`hkdf_into`] to derive the key directly
+/// into storage that will be wiped on drop.
 ///
 /// [RFC 5869]: https://tools.ietf.org/html/rfc5869
 pub fn hkdf(salt: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32] {
     let mut okm = [0; 32];
-    Hkdf::<Sha256>::new(Some(salt), ikm)
-        .expand(label, &mut okm)
-        .expect("okm is the correct length");
+    hkdf_into(salt, label, ikm, &mut okm);
     okm
+}
+
+/// Derives the same 32-byte key as [`hkdf()`], writing directly into `out`.
+pub fn hkdf_into(salt: &[u8], label: &[u8], ikm: &[u8], out: &mut [u8; 32]) {
+    Hkdf::<Sha256>::new(Some(salt), ikm)
+        .expand(label, out)
+        .expect("out is the correct length");
 }
 
 /// The bech32 checksum algorithm, defined in [BIP-173].
@@ -66,6 +84,11 @@ pub fn hkdf(salt: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32] {
 enum Bech32Long {}
 impl bech32::Checksum for Bech32Long {
     type MidstateRepr = u32;
+
+    type CorrectionField = <bech32::Bech32 as bech32::Checksum>::CorrectionField;
+    const ROOT_GENERATOR: Self::CorrectionField = bech32::Bech32::ROOT_GENERATOR;
+    const ROOT_EXPONENTS: core::ops::RangeInclusive<usize> = bech32::Bech32::ROOT_EXPONENTS;
+
     const CODE_LENGTH: usize = usize::MAX;
     const CHECKSUM_LENGTH: usize = bech32::Bech32::CHECKSUM_LENGTH;
     const GENERATOR_SH: [u32; 5] = bech32::Bech32::GENERATOR_SH;
@@ -100,6 +123,7 @@ pub fn bech32_encode_to_fmt(f: &mut impl fmt::Write, hrp: bech32::Hrp, data: &[u
 ///
 /// This implements Bech32 as defined in [BIP-173], except it does not enforce the length
 /// restriction, allowing for a reduction in error-correcting properties.
+/// Decoded data must have canonical zero padding of at most four bits.
 ///
 /// [BIP-173]: https://github.com/bitcoin/bips/blob/master/bip-0173.mediawiki
 pub fn bech32_decode<E, F, G, H, T>(
@@ -113,11 +137,20 @@ where
     G: FnOnce(bech32::Hrp) -> Result<(), E>,
     H: FnOnce(bech32::Hrp, bech32::primitives::decode::ByteIter) -> Result<T, E>,
 {
-    CheckedHrpstring::new::<Bech32Long>(s)
-        .map_err(parse_err)
+    let parsed = CheckedHrpstring::new::<Bech32Long>(s)
         .and_then(|parsed| {
-            hrp_filter(parsed.hrp()).and_then(|()| data_parse(parsed.hrp(), parsed.byte_iter()))
+            // The checked checksum does not validate the zero padding discarded by byte_iter.
+            // InvalidLength is the closest representable error in the existing callback type;
+            // padding failure does not mean that the checksum itself failed.
+            parsed.validate_segwit_padding().map_err(|_| {
+                bech32::primitives::decode::CheckedHrpstringError::Checksum(
+                    bech32::primitives::decode::ChecksumError::InvalidLength,
+                )
+            })?;
+            Ok(parsed)
         })
+        .map_err(parse_err)?;
+    hrp_filter(parsed.hrp()).and_then(|()| data_parse(parsed.hrp(), parsed.byte_iter()))
 }
 
 /// `HPKE.SealBase(pk_recip, info, aad = "", plaintext)`
@@ -165,21 +198,32 @@ pub fn hpke_open<Kem: hpke::Kem>(
     sk_recip: &Kem::PrivateKey,
     info: &[u8],
     ciphertext: &[u8],
-) -> Result<Vec<u8>, hpke::HpkeError> {
-    hpke::single_shot_open::<hpke::aead::ChaCha20Poly1305, hpke::kdf::HkdfSha256, Kem>(
+) -> Result<SecretSlice<u8>, hpke::HpkeError> {
+    use hpke::{Deserializable, Serializable, aead::AeadTag};
+
+    type A = hpke::aead::ChaCha20Poly1305;
+    const TAG_LEN: usize = <AeadTag<A> as Serializable>::OutputSize::USIZE;
+    let (encrypted, tag) = ciphertext
+        .split_last_chunk::<TAG_LEN>()
+        .ok_or(hpke::HpkeError::OpenError)?;
+    let mut plaintext = SecretSlice::from(encrypted.to_vec());
+    hpke::single_shot_open_inout_detached::<A, hpke::kdf::HkdfSha256, Kem>(
         &hpke::OpModeR::Base,
         sk_recip,
         encapped_key,
         info,
-        ciphertext,
+        plaintext.expose_secret_mut().into(),
         &[],
-    )
+        &AeadTag::<A>::from_bytes(tag)?,
+    )?;
+    Ok(plaintext)
 }
 
 #[cfg(test)]
 mod tests {
     use hpke::Kem;
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
+    use secrecy::ExposeSecret;
 
     use super::{aead_decrypt, aead_encrypt, bech32_decode, bech32_encode, hpke_open, hpke_seal};
 
@@ -187,9 +231,33 @@ mod tests {
     fn aead_round_trip() {
         let key = [14; 32];
         let plaintext = b"12345678";
-        let encrypted = aead_encrypt(&key, plaintext);
+        let mut encrypted = aead_encrypt(&key, plaintext);
         let decrypted = aead_decrypt(&key, plaintext.len(), &encrypted).unwrap();
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.expose_secret(), plaintext);
+        assert!(aead_decrypt(&key, plaintext.len() + 1, &encrypted).is_err());
+        let tag = &encrypted[plaintext.len()..];
+        assert!(aead_decrypt(&key, 0, &tag[1..]).is_err());
+        *encrypted.last_mut().unwrap() ^= 1;
+        assert!(aead_decrypt(&key, plaintext.len(), &encrypted).is_err());
+    }
+
+    #[test]
+    fn hkdf_into_known_answer() {
+        // First 32 output bytes of RFC 5869, Appendix A.1.
+        let salt: [u8; 13] = core::array::from_fn(|i| i as u8);
+        let info: [u8; 10] = core::array::from_fn(|i| 0xf0 + i as u8);
+        let ikm = [0x0b; 22];
+        let mut out = [0; 32];
+        super::hkdf_into(&salt, &info, &ikm, &mut out);
+        assert_eq!(
+            out,
+            [
+                0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a, 0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36,
+                0x2f, 0x2a, 0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c, 0x5d, 0xb0, 0x2d, 0x56,
+                0xec, 0xc4, 0xc5, 0xbf,
+            ]
+        );
+        assert_eq!(super::hkdf(&salt, &info, &ikm), out);
     }
 
     #[test]
@@ -208,6 +276,40 @@ mod tests {
     }
 
     #[test]
+    fn bech32_rejects_noncanonical_padding() {
+        use bech32::{Fe32, Fe32IterExt};
+
+        let hrp = bech32::Hrp::parse_unchecked("test");
+        // Encode five-bit symbols directly so even the invalid padding has a valid checksum.
+        let decode = |data: &str| {
+            let encoded = data
+                .chars()
+                .map(|c| Fe32::from_char(c).unwrap())
+                .with_checksum::<super::Bech32Long>(&hrp)
+                .chars()
+                .collect::<String>();
+            bech32_decode(
+                &encoded,
+                |_| (),
+                |_| Ok(()),
+                |_, bytes| Ok(bytes.collect::<Vec<_>>()),
+            )
+        };
+
+        // Nonzero padding, and five, six, or seven unused bits.
+        for data in ["qqqqp", "q", "qqqqqq", "qqq"] {
+            assert_eq!(decode(data), Err(()), "{data}");
+        }
+        // All legal padding lengths, plus an empty payload.
+        for bytes in 0..=5 {
+            assert_eq!(
+                decode(&"q".repeat((bytes * 8usize).div_ceil(5))),
+                Ok(vec![0; bytes])
+            );
+        }
+    }
+
+    #[test]
     fn hpke_round_trip() {
         type Kem = hpke::kem::DhP256HkdfSha256;
         let mut rng = UnwrapErr(SysRng);
@@ -217,9 +319,17 @@ mod tests {
         let info = b"foobar";
         let plaintext = b"12345678";
 
-        let (encapped_key, ciphertext) = hpke_seal::<Kem, _>(&pk_recip, info, plaintext, &mut rng);
+        let (encapped_key, mut ciphertext) =
+            hpke_seal::<Kem, _>(&pk_recip, info, plaintext, &mut rng);
         let decrypted = hpke_open::<Kem>(&encapped_key, &sk_recip, info, &ciphertext).unwrap();
-
-        assert_eq!(decrypted, plaintext);
+        assert_eq!(decrypted.expose_secret(), plaintext);
+        *ciphertext.last_mut().unwrap() ^= 1;
+        let tag = &ciphertext[plaintext.len()..];
+        for invalid in [&ciphertext[..], &tag[1..]] {
+            assert!(matches!(
+                hpke_open::<Kem>(&encapped_key, &sk_recip, info, invalid),
+                Err(hpke::HpkeError::OpenError)
+            ));
+        }
     }
 }

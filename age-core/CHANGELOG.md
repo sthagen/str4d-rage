@@ -8,9 +8,26 @@ to 1.0.0 are beta releases.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-01
+### Added
+- `age_core::primitives::hkdf_into`
+
 ### Changed
-- MSRV is now 1.85.0.
-- Migrated to `chacha20poly1305 0.11`, `hpke 0.14`.
+- MSRV is now 1.87.0.
+- Migrated to `chacha20poly1305 0.11`, `hpke 0.15`.
+- `age_core::plugin::Connection` now wipes its stanza-parsing buffer when the
+  connection is dropped, including after a read or parse error.
+- `age_core::primitives::{aead_decrypt, hpke_open}` now return plaintext in a
+  `secrecy::SecretSlice<u8>` instead of a `Vec<u8>`. Use `ExposeSecret` to
+  borrow the bytes; the buffer is wiped on drop.
+- `age_core::primitives::hpke_open` now returns `hpke::HpkeError::OpenError`
+  for ciphertext shorter than an authentication tag, even if decapsulation
+  would also fail.
+- Unused implicit Cargo dependency features have been removed.
+
+### Fixed
+- `age_core::primitives::bech32_decode` now rejects nonzero or excessive
+  trailing padding bits even when the Bech32 checksum is valid.
 
 ## [0.12.0] - 2026-07-13
 ### Added

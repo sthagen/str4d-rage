@@ -1,7 +1,7 @@
 [package]
 name = "rage"
-description = "[BETA] A simple, secure, and modern encryption tool."
-version = "0.12.1"
+description = "A simple, secure, and modern encryption tool."
+version = "0.13.0"
 authors.workspace = true
 repository.workspace = true
 readme = "../README.md"
@@ -105,14 +105,14 @@ maintenance = { status = "experimental" }
 
 [dependencies]
 # rage and rage-keygen dependencies
-age = { workspace = true, features = ["armor", "cli-common", "plugin"] }
+age = { workspace = true, features = ["armor", "cli-common", "legacy", "plugin"] }
+age-core.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["string", "unstable-styles"] }
 console.workspace = true
 env_logger.workspace = true
 i18n-embed = { workspace = true, features = ["desktop-requester"] }
 i18n-embed-fl.workspace = true
-lazy_static.workspace = true
 log.workspace = true
 pinentry.workspace = true
 rust-embed.workspace = true
@@ -125,7 +125,7 @@ fuser = { version = "0.16", optional = true }
 libc = { version = "0.2", optional = true }
 tar = { version = "0.4", optional = true }
 time = { version = "0.3", optional = true }
-zip = { version = "8", optional = true, default-features = false, features = [
+zip = { version = "9", optional = true, default-features = false, features = [
     "aes-crypto",
     "deflate",
     "bzip2",
@@ -136,19 +136,26 @@ zip = { version = "8", optional = true, default-features = false, features = [
 [build-dependencies]
 clap = { workspace = true, features = ["string", "unstable-styles"] }
 clap_complete = "4"
-clap_mangen = "0.2"
+clap_mangen = "0.3"
 flate2.workspace = true
 i18n-embed.workspace = true
 i18n-embed-fl.workspace = true
-lazy_static.workspace = true
 rust-embed.workspace = true
 
 [dev-dependencies]
-trycmd = ">= 0.15.0, < 0.15.10" # trycmd 0.15.10 breaks line ending normalization on Windows.
+trycmd = "1"
 
 [features]
 default = ["ssh"]
-mount = ["ctrlc", "fuse_mt", "fuser", "libc", "tar", "time", "zip"]
+mount = [
+    "dep:ctrlc",
+    "dep:fuse_mt",
+    "dep:fuser",
+    "dep:libc",
+    "dep:tar",
+    "dep:time",
+    "dep:zip",
+]
 ssh = ["age/ssh"]
 unstable = ["age/unstable"]
 
